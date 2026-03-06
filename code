@@ -1,0 +1,245 @@
+"""
+Transfer function estimation from stimulation-evoked neural responses.
+
+This script:
+1. Loads averaged stimulation-evoked neural response windows from a local pickle file
+2. Fits a linear state-space model:
+       x[t+1] = A x[t] + B u[t]
+3. Rescales A and B channel-wise to match observed output ranges
+4. Computes the frequency response H(z) = (zI - A)^(-1) B
+5. Extracts peak gain, -3 dB cutoff, and PF ratio
+6. Plots gain vs. frequency
+
+Expected pickle format:
+{
+    "averaged_clean_windows": array-like of shape (N_channels, T_timepoints)
+}
+"""
+
+from pathlib import Path
+import pickle
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+# =========================
+# Configuration
+# =========================
+DATA_PATH = Path("data/example_windows.pkl")
+N_FREQ = 2000
+IMPULSE_INDEX = 2
+
+
+# =========================
+# Helper functions
+# =========================
+def load_data(pkl_path: Path) -> np.ndarray:
+    """Load averaged clean windows from a pickle file."""
+    if not pkl_path.exists():
+        raise FileNotFoundError(
+            f"Data file not found: {pkl_path}\n"
+            "Place your example .pkl file in the specified location."
+        )
+
+    with open(pkl_path, "rb") as f:
+        payload = pickle.load(f)
+
+    if "averaged_clean_windows" not in payload:
+        raise KeyError(
+            "The pickle file must contain the key 'averaged_clean_windows'."
+        )
+
+    x = np.array(payload["averaged_clean_windows"], dtype=float)
+
+    if x.ndim != 2:
+        raise ValueError(
+            f"'averaged_clean_windows' must be 2D, got shape {x.shape}."
+        )
+
+    return x
+
+
+def build_state_space_matrices(x: np.ndarray, impulse_index: int):
+    """Fit A and B using least-squares / pseudoinverse."""
+    n_channels, t_points = x.shape
+    if t_points < 2:
+        raise ValueError("Input data must contain at least 2 time points.")
+
+    x1 = x[:, :-1]   # shape: (N, T-1)
+    x2 = x[:, 1:]    # shape: (N, T-1)
+
+    u = np.zeros((1, t_points - 1), dtype=float)
+    if not (0 <= impulse_index < t_points - 1):
+        raise ValueError(
+            f"IMPULSE_INDEX must be between 0 and {t_points - 2}, got {impulse_index}."
+        )
+    u[0, impulse_index] = 1.0
+
+    z = np.vstack([x1, u])          # shape: (N+1, T-1)
+    z_pinv = np.linalg.pinv(z)      # shape: (T-1, N+1)
+    ab = x2 @ z_pinv                # shape: (N, N+1)
+
+    a = ab[:, :n_channels]          # shape: (N, N)
+    b = ab[:, -1:]                  # shape: (N, 1)
+
+    return a, b, x1, x2, u
+
+
+def rescale_matrices(a: np.ndarray, b: np.ndarray, x1: np.ndarray, x2: np.ndarray, u: np.ndarray):
+    """Rescale rows of A and B so predicted output range matches observed range."""
+    x2_hat = a @ x1 + b @ u
+
+    a_scaled = a.copy()
+    b_scaled = b.copy()
+
+    n_channels = a.shape[0]
+    for k in range(n_channels):
+        actual_range = x2[k, :].max() - x2[k, :].min()
+        predicted_range = x2_hat[k, :].max() - x2_hat[k, :].min()
+
+        if predicted_range == 0:
+            scaling_factor = 1.0
+        else:
+            scaling_factor = actual_range / predicted_range
+
+        a_scaled[k, :] *= scaling_factor
+        b_scaled[k, :] *= scaling_factor
+
+    return a_scaled, b_scaled
+
+
+def compute_frequency_response(a_scaled: np.ndarray, b_scaled: np.ndarray, n_freq: int):
+    """Compute H(z) = (zI - A)^(-1)B along the unit circle."""
+    n_channels = a_scaled.shape[0]
+    identity = np.eye(n_channels)
+
+    w = np.linspace(0, np.pi, n_freq)
+    z_vals = np.exp(-1j * w)
+
+    h = np.zeros((n_freq, n_channels, 1), dtype=np.complex128)
+
+    for i, z in enumerate(z_vals):
+        hz = np.linalg.solve(z * identity - a_scaled, b_scaled)
+        h[i] = hz
+
+    return w, z_vals, h
+
+
+def compute_gain_metrics(w: np.ndarray, h: np.ndarray):
+    """Compute sigma(w), peak gain, DC gain, cutoff, and PF ratio."""
+    h_mat = h[:, :, 0]                  # shape: (n_freq, N)
+    sigma = np.linalg.norm(h_mat, axis=1)
+
+    idx_peak = np.argmax(sigma)
+    sigma_peak = sigma[idx_peak]
+    w_peak = w[idx_peak]
+
+    sigma_dc = sigma[0]
+    sigma_target = sigma_dc / np.sqrt(2)
+
+    cut_idxs = np.where(sigma <= sigma_target)[0]
+    if len(cut_idxs) == 0:
+        idx_cut = None
+        w_cut = None
+        sigma_floor = None
+        pf_ratio = np.nan
+    else:
+        idx_cut = cut_idxs[0]
+        w_cut = w[idx_cut]
+        sigma_floor = sigma[idx_cut]
+        pf_ratio = sigma_peak / sigma_floor
+
+    return {
+        "sigma": sigma,
+        "idx_peak": idx_peak,
+        "sigma_peak": sigma_peak,
+        "w_peak": w_peak,
+        "sigma_dc": sigma_dc,
+        "sigma_target": sigma_target,
+        "idx_cut": idx_cut,
+        "w_cut": w_cut,
+        "sigma_floor": sigma_floor,
+        "pf_ratio": pf_ratio,
+    }
+
+
+def plot_gain_vs_frequency(w: np.ndarray, metrics: dict):
+    """Plot gain vs frequency in dB."""
+    sigma = metrics["sigma"]
+    idx_peak = metrics["idx_peak"]
+    w_peak = metrics["w_peak"]
+    sigma_target = metrics["sigma_target"]
+    idx_cut = metrics["idx_cut"]
+    w_cut = metrics["w_cut"]
+
+    sigma_db = 20 * np.log10(sigma + 1e-12)
+    sigma_target_db = 20 * np.log10(sigma_target + 1e-12)
+
+    plt.figure(figsize=(7, 4))
+    plt.plot(w, sigma_db)
+
+    # Peak point
+    plt.scatter(w_peak, sigma_db[idx_peak])
+    plt.axvline(w_peak, linestyle="--")
+    plt.text(w_peak, sigma_db[idx_peak], "  F1", va="bottom")
+
+    # -3 dB line
+    plt.axhline(sigma_target_db, linestyle="--")
+
+    # Cutoff point
+    if idx_cut is not None:
+        plt.scatter(w_cut, sigma_db[idx_cut])
+        plt.axvline(w_cut, linestyle="--")
+        plt.text(w_cut, sigma_db[idx_cut], "  F2", va="top")
+
+    plt.xlabel("Frequency ω (radians/sample)")
+    plt.ylabel("Magnitude (dB)")
+    plt.title("Gain vs Frequency")
+
+    ymin = np.floor(sigma_db.min() / 10) * 10
+    ymax = np.ceil(sigma_db.max() / 10) * 10
+    plt.yticks(np.arange(ymin, ymax + 1, 10))
+
+    plt.tight_layout()
+    plt.show()
+
+
+def main():
+    x = load_data(DATA_PATH)
+    n_channels, t_points = x.shape
+
+    a, b, x1, x2, u = build_state_space_matrices(x, IMPULSE_INDEX)
+    a_scaled, b_scaled = rescale_matrices(a, b, x1, x2, u)
+    w, z_vals, h = compute_frequency_response(a_scaled, b_scaled, N_FREQ)
+    metrics = compute_gain_metrics(w, h)
+
+    print("=== DATA SHAPES ===")
+    print("X shape:", x.shape)
+    print("w shape:", w.shape)
+    print("z_vals shape:", z_vals.shape)
+    print("H shape:", h.shape)
+
+    print("\n=== IMPORTANT VALUES ===")
+    print("Number of channels (N):", n_channels)
+    print("Number of time points (T):", t_points)
+    print("Peak index (F1):", metrics["idx_peak"])
+    print("Peak frequency w1:", metrics["w_peak"])
+    print("Peak gain:", metrics["sigma_peak"])
+
+    print("\nDC gain:", metrics["sigma_dc"])
+    print("Target (-3 dB) gain:", metrics["sigma_target"])
+
+    if metrics["idx_cut"] is not None:
+        print("Cutoff index (F2):", metrics["idx_cut"])
+        print("Cutoff frequency wc:", metrics["w_cut"])
+        print("Floor gain:", metrics["sigma_floor"])
+    else:
+        print("No -3 dB cutoff found")
+
+    print("\nPF ratio:", metrics["pf_ratio"])
+
+    plot_gain_vs_frequency(w, metrics)
+
+
+if __name__ == "__main__":
+    main()
